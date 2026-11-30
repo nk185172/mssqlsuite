@@ -4,6 +4,15 @@ on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      stress:
+        description: Run 50 SQL Server installations instead of the standard tests
+        type: boolean
+        default: false
+      stress-retry:
+        description: Enable cleanup and retry on the disposable stress runners
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -11,6 +20,7 @@ permissions:
 jobs:
   retry-scenarios:
     name: Simulated SQL Engine failure scenarios
+    if: ${{ !inputs.stress }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -20,6 +30,7 @@ jobs:
 
   real-install-retry:
     name: Real SQL Server install and retry
+    if: ${{ !inputs.stress }}
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -76,3 +87,79 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows authentication failed." }
           sqlcmd -S localhost -U sa -P 'Test-Sql-Retry-123!' -b -Q "IF SERVERPROPERTY('Collation') <> 'Latin1_General_CI_AS_KS' THROW 50000, 'Unexpected collation', 1; SELECT 1;"
           if ($LASTEXITCODE -ne 0) { throw "SQL authentication or collation check failed." }
+
+  parallel-installations:
+    name: SQL Server 2019 stress (${{ matrix.job }})
+    if: ${{ inputs.stress }}
+    runs-on: windows-2022
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      max-parallel: 50
+      matrix:
+        job:
+          - 1
+          - 2
+          - 3
+          - 4
+          - 5
+          - 6
+          - 7
+          - 8
+          - 9
+          - 10
+          - 11
+          - 12
+          - 13
+          - 14
+          - 15
+          - 16
+          - 17
+          - 18
+          - 19
+          - 20
+          - 21
+          - 22
+          - 23
+          - 24
+          - 25
+          - 26
+          - 27
+          - 28
+          - 29
+          - 30
+          - 31
+          - 32
+          - 33
+          - 34
+          - 35
+          - 36
+          - 37
+          - 38
+          - 39
+          - 40
+          - 41
+          - 42
+          - 43
+          - 44
+          - 45
+          - 46
+          - 47
+          - 48
+          - 49
+          - 50
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install SQL Server
+        uses: ./
+        with:
+          install: sqlengine
+          show-log: 'false'
+          collation: Latin1_General_CI_AS_KS
+          version: '2019'
+          retry-sqlengine-on-clean-runner: ${{ inputs['stress-retry'] && 'true' || 'false' }}
+      - name: Verify SQL Server
+        shell: pwsh
+        run: |
+          sqlcmd -S localhost -E -b -Q "IF CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)) NOT LIKE '15.%' THROW 50000, 'Unexpected SQL Server version', 1; IF SERVERPROPERTY('Collation') <> 'Latin1_General_CI_AS_KS' THROW 50001, 'Unexpected collation', 1; IF NOT EXISTS (SELECT 1 FROM sys.sql_logins WHERE name = 'sa' AND is_disabled = 0) THROW 50002, 'sa login is disabled', 1; SELECT 1;"
+          if ($LASTEXITCODE -ne 0) { throw "SQL Server verification failed." }

@@ -44,8 +44,8 @@ if ("sqlengine" -in $Install) {
 
     if ($iswindows) {
 
-        Push-Location $path
         . $PSScriptRoot\download.ps1 -Path $Path -Version $Version
+        Push-Location $path
 
         switch ($Version) {
             "2017" {
@@ -62,7 +62,10 @@ if ("sqlengine" -in $Install) {
             }
         }
 
-        Start-Process -Wait -FilePath ./sqlsetup.exe -ArgumentList /qs, /x:setup
+        $extraction = Start-Process -Wait -PassThru -FilePath ./sqlsetup.exe -ArgumentList /qs, /x:setup
+        if ($extraction.ExitCode -ne 0) {
+            throw "SQL Server installer extraction failed with exit code $($extraction.ExitCode)."
+        }
 
         $filestreamShareName = "MSSQLSERVER"
         if (Get-SmbShare -Name $filestreamShareName -ErrorAction SilentlyContinue) {
@@ -156,8 +159,15 @@ if ("sqlengine" -in $Install) {
 
         Set-ItemProperty -path "HKLM:\Software\Microsoft\Microsoft SQL Server\MSSQL$versionMajor.MSSQLSERVER\MSSQLSERVER\" -Name LoginMode -Value 2
         Restart-Service MSSQLSERVER
-        sqlcmd -S localhost -q "ALTER LOGIN [sa] WITH PASSWORD=N'$SaPassword'"
-        sqlcmd -S localhost -q "ALTER LOGIN [sa] ENABLE"
+        $escapedSaPassword = $SaPassword.Replace("'", "''")
+        sqlcmd -S localhost -b -q "ALTER LOGIN [sa] WITH PASSWORD=N'$escapedSaPassword'"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to set the SQL Server sa password (sqlcmd exit code $LASTEXITCODE)."
+        }
+        sqlcmd -S localhost -b -q "ALTER LOGIN [sa] ENABLE"
+        if ($LASTEXITCODE -ne 0) {
+            throw "Failed to enable the SQL Server sa login (sqlcmd exit code $LASTEXITCODE)."
+        }
         Pop-Location
 
         Write-Output "sql server $Version installed at localhost and accessible with both windows and sql auth"

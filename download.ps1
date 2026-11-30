@@ -54,36 +54,39 @@ function Invoke-DownloadWithRetry {
 
     $interval = 30
     $downloadStartTime = Get-Date
-    for ($retries = 20; $retries -gt 0; $retries--) {
-        try {
-            $attemptStartTime = Get-Date
-            (New-Object System.Net.WebClient).DownloadFile($Url, $Path)
-            $attemptSeconds = [math]::Round(($(Get-Date) - $attemptStartTime).TotalSeconds, 2)
-            Write-Host "Package downloaded in $attemptSeconds seconds"
+    $temporaryPath = "$Path.$([guid]::NewGuid().ToString('N')).partial"
+    try {
+        for ($attempt = 1; $attempt -le 20; $attempt++) {
+            try {
+                $attemptStartTime = Get-Date
+                (New-Object System.Net.WebClient).DownloadFile($Url, $temporaryPath)
+                Move-Item -LiteralPath $temporaryPath -Destination $Path -Force -ErrorAction Stop
+                $attemptSeconds = [math]::Round(($(Get-Date) - $attemptStartTime).TotalSeconds, 2)
+                Write-Host "Package downloaded in $attemptSeconds seconds"
+                return $Path
+            } catch {
+                $attemptSeconds = [math]::Round(($(Get-Date) - $attemptStartTime).TotalSeconds, 2)
+                Write-Warning "Package download failed in $attemptSeconds seconds"
+                Write-Warning $_.Exception.Message
 
-            break
-
-        } catch {
-            $attemptSeconds = [math]::Round(($(Get-Date) - $attemptStartTime).TotalSeconds, 2)
-            Write-Warning "Package download failed in $attemptSeconds seconds"
-            Write-Warning $_.Exception.Message
-
-            if ($_.Exception.InnerException.Response.StatusCode -eq [System.Net.HttpStatusCode]::NotFound) {
-                Write-Warning "Request returned 404 Not Found. Aborting download."
-                $retries = 0
+                $downloadException = $_.Exception
+                while ($downloadException -and $downloadException -isnot [System.Net.WebException]) {
+                    $downloadException = $downloadException.InnerException
+                }
+                if ($downloadException.Response.StatusCode -eq [System.Net.HttpStatusCode]::NotFound -or $attempt -eq 20) {
+                    $totalSeconds = [math]::Round(($(Get-Date) - $downloadStartTime).TotalSeconds, 2)
+                    throw "Package download failed after $attempt attempt(s) and $totalSeconds seconds: $($_.Exception.Message)"
+                }
             }
-        }
 
-        if ($retries -eq 0) {
-            $totalSeconds = [math]::Round(($(Get-Date) - $downloadStartTime).TotalSeconds, 2)
-            throw "Package download failed after $totalSeconds seconds"
+            Write-Warning "Waiting $interval seconds before retrying (retries left: $(20 - $attempt))..."
+            Start-Sleep -Seconds $interval
         }
-
-        Write-Warning "Waiting $interval seconds before retrying (retries left: $retries)..."
-        Start-Sleep -Seconds $interval
+    } finally {
+        if (Test-Path -LiteralPath $temporaryPath) {
+            Remove-Item -LiteralPath $temporaryPath -Force -ErrorAction Stop
+        }
     }
-
-    return $Path
 }
 
 function DownloadWindowsSql($path, $version) {

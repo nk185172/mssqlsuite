@@ -45,7 +45,9 @@ class Stub {
 SCRIPT = r"""
 $ErrorActionPreference = 'Stop'
 $env:ProgramFiles = $env:TEST_PROGRAMFILES
-function Start-Process { }
+function Start-Process {
+    [pscustomobject]@{ ExitCode = if ($env:TEST_MODE -eq 'extractionfail') { 8 } else { 0 } }
+}
 function Test-Path {
     [CmdletBinding()]
     param([Parameter(Position=0)][string]$LiteralPath)
@@ -75,9 +77,53 @@ function Remove-SmbShare {
 }
 function Set-ItemProperty { }
 function Restart-Service { }
-function sqlcmd { }
+function sqlcmd {
+    $statement = $args | Where-Object { $_ -like 'ALTER LOGIN*' }
+    Add-Content -LiteralPath "$env:TEST_STATE\sqlcmd.txt" -Value ($args -join ' ')
+    if (($env:TEST_MODE -eq 'passwordfail' -and $statement -like '*WITH PASSWORD*') -or
+        ($env:TEST_MODE -eq 'enablefail' -and $statement -like '*ENABLE*')) {
+        $global:LASTEXITCODE = 4
+    } else {
+        $global:LASTEXITCODE = 0
+    }
+}
 try {
-    & $env:TEST_MAIN -Install sqlengine -SaPassword 'fixture' -ShowLog false -Version 2019 -Path $env:TEST_WORK -RetrySqlEngineOnCleanRunner $env:TEST_RETRY
+    & $env:TEST_MAIN -Install sqlengine -SaPassword "fixture'password" -ShowLog false -Version 2019 -Path $env:TEST_WORK -RetrySqlEngineOnCleanRunner $env:TEST_RETRY
+    exit 0
+} catch {
+    Write-Output $_.Exception.Message
+    exit 42
+}
+"""
+
+DOWNLOAD_SCRIPT = r"""
+$ErrorActionPreference = 'Stop'
+class NotFoundResponse : System.Net.WebResponse {
+    [System.Net.HttpStatusCode]$StatusCode = [System.Net.HttpStatusCode]::NotFound
+}
+function Start-Sleep { }
+function New-Object {
+    param([string]$TypeName)
+    if ($TypeName -ne 'System.Net.WebClient') { throw "Unexpected type $TypeName" }
+    $client = [pscustomobject]@{}
+    $client | Add-Member -MemberType ScriptMethod -Name DownloadFile -Value {
+        param($url, $destination)
+        $countFile = "$env:TEST_STATE\download-count"
+        $count = if (Test-Path -LiteralPath $countFile) { [int](Get-Content -LiteralPath $countFile) } else { 0 }
+        $count++
+        Set-Content -LiteralPath $countFile -Value $count
+        [System.IO.File]::WriteAllText($destination, 'partial')
+        if ($env:TEST_MODE -eq 'notfound') {
+            throw [System.Net.WebException]::new('not found', $null, [System.Net.WebExceptionStatus]::ProtocolError, [NotFoundResponse]::new())
+        }
+        if ($env:TEST_MODE -eq 'alwaysfail' -or $count -lt 3) { throw 'simulated download failure' }
+        [System.IO.File]::WriteAllText($destination, 'complete')
+    }
+    return $client
+}
+try {
+    . $env:TEST_DOWNLOAD -Path $env:TEST_WORK -Version 2019
+    Invoke-DownloadWithRetry -Url 'https://example.invalid/fixture' -Path $env:TEST_DESTINATION
     exit 0
 } catch {
     Write-Output $_.Exception.Message
@@ -102,6 +148,9 @@ def main():
             ("uninstallfail", "true", ["install", "uninstall"]),
             ("uninstall-incomplete", "true", ["install", "uninstall"]),
             ("retryfail", "true", ["install", "uninstall", "install"]),
+            ("extractionfail", "true", []),
+            ("passwordfail", "true", ["install", "uninstall", "install"]),
+            ("enablefail", "true", ["install", "uninstall", "install"]),
             ("preexisting", "true", []),
             ("preexisting-dir", "true", []),
             ("preexisting-registry", "true", []),
@@ -132,7 +181,7 @@ def main():
             assert actions == expected, (mode, retry, actions, output)
             succeeded = retry == "true" and mode in ("normal", "startup-handle", "recovery-handle", "no-service")
             assert result.returncode == (0 if succeeded else 42), (mode, output)
-            if not mode.startswith("preexisting"):
+            if not mode.startswith("preexisting") and mode != "extractionfail":
                 assert "fixture summary" in output, (mode, output)
             if mode in ("uninstallfail", "uninstall-incomplete"):
                 assert "No files or shares were removed" in output, output
@@ -149,7 +198,38 @@ def main():
                 assert (instance / "master.mdf").read_text() == "preexisting"
             if mode == "retryfail":
                 assert output.count("fixture summary") == 2, output
+            if mode == "extractionfail":
+                assert "installer extraction failed with exit code 8" in output, output
+            if mode in ("passwordfail", "enablefail"):
+                assert "Failed to " + ("set the SQL Server sa password" if mode == "passwordfail" else "enable the SQL Server sa login") in output, output
+                statements = (state / "sqlcmd.txt").read_text()
+                assert "fixture''password" in statements, statements
+                assert all(" -b " in statement for statement in statements.splitlines()), statements
+                assert ("ENABLE" in statements) == (mode == "enablefail"), statements
             print(f"PASS {mode}, retry={retry}: {actions}")
+
+        for mode, expected_count in [("transient", 3), ("alwaysfail", 20), ("notfound", 1)]:
+            case = base / ("download-" + mode)
+            work, state = case / "work", case / "state"
+            work.mkdir(parents=True)
+            state.mkdir()
+            (work / "sqlsetup.exe").touch()
+            (work / "sqlsetup.box").touch()
+            destination = case / "package"
+            destination.write_text("original")
+            env = os.environ.copy()
+            env.update(TEST_STATE=str(state), TEST_MODE=mode, TEST_WORK=str(work),
+                       TEST_DOWNLOAD=str(ROOT / "download.ps1"), TEST_DESTINATION=str(destination))
+            result = subprocess.run(["pwsh", "-NoProfile", "-Command", DOWNLOAD_SCRIPT],
+                                    env=env, text=True, capture_output=True, timeout=30)
+            output = result.stdout + result.stderr
+            assert result.returncode == (0 if mode == "transient" else 42), output
+            assert int((state / "download-count").read_text()) == expected_count, output
+            assert destination.read_text() == ("complete" if mode == "transient" else "original"), output
+            assert not list(case.glob("package.*.partial")), output
+            if mode != "transient":
+                assert f"Package download failed after {expected_count} attempt(s)" in output, output
+            print(f"PASS download {mode}: {expected_count} attempts")
 
 
 if __name__ == "__main__":

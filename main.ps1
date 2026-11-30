@@ -6,7 +6,9 @@ param (
     [string]$Collation = "SQL_Latin1_General_CP1_CI_AS",
     [ValidateSet("2022", "2019", "2017")]
     [string]$Version = "2019",
-    [string]$Path = 'C:\temp'
+    [string]$Path = 'C:\temp',
+    [ValidateSet("true", "false")]
+    [string]$RetrySqlEngineOnCleanRunner = "false"
 )
 
 if ("sqlengine" -in $Install) {
@@ -68,10 +70,34 @@ if ("sqlengine" -in $Install) {
             Write-Output "FILESTREAM share MSSQLSERVER already exists; using $filestreamShareName"
         }
 
-        $setupStartTime = Get-Date
-        .\setup\setup.exe /q /ACTION=Install /INSTANCENAME=MSSQLSERVER /ASSYSADMINACCOUNTS='BUILTIN\ADMINISTRATORS' /FEATURES='SQLENGINE,FULLTEXT' /FILESTREAMLEVEL=3 /UPDATEENABLED=0 "/FILESTREAMSHARENAME=$filestreamShareName" /SQLSVCACCOUNT='NT SERVICE\MSSQLSERVER' /SQLSYSADMINACCOUNTS='BUILTIN\ADMINISTRATORS' /TCPENABLED=1 /NPENABLED=0 /IACCEPTSQLSERVERLICENSETERMS /SQLCOLLATION=$Collation $installOptions
-        $setupExitCode = $LASTEXITCODE
-        if ($setupExitCode -notin @(0, 3010)) {
+        $instancePath = Join-Path $env:ProgramFiles "Microsoft SQL Server\MSSQL$versionMajor.MSSQLSERVER"
+        $instanceNamesPath = 'HKLM:\SOFTWARE\Microsoft\Microsoft SQL Server\Instance Names\SQL'
+        function Get-DefaultSqlInstanceId {
+            if (Test-Path -LiteralPath $instanceNamesPath) {
+                (Get-ItemProperty -LiteralPath $instanceNamesPath -ErrorAction Stop).PSObject.Properties['MSSQLSERVER'].Value
+            }
+        }
+        function Get-DefaultSqlService {
+            Get-Service -ErrorAction Stop | Where-Object Name -eq 'MSSQLSERVER'
+        }
+
+        if ($RetrySqlEngineOnCleanRunner -eq 'true') {
+            if ((Get-DefaultSqlService) -or (Get-DefaultSqlInstanceId) -or (Test-Path -LiteralPath $instancePath)) {
+                throw "Cannot enable SQL Engine cleanup: the default instance or its data directory already exists."
+            }
+            if (Get-SmbShare -ErrorAction Stop | Where-Object Name -eq $filestreamShareName) {
+                throw "Cannot enable SQL Engine cleanup: FILESTREAM share $filestreamShareName already exists."
+            }
+        }
+
+        for ($attempt = 1; $attempt -le 2; $attempt++) {
+            $setupStartTime = Get-Date
+            .\setup\setup.exe /q /ACTION=Install /INSTANCENAME=MSSQLSERVER /ASSYSADMINACCOUNTS='BUILTIN\ADMINISTRATORS' /FEATURES='SQLENGINE,FULLTEXT' /FILESTREAMLEVEL=3 /UPDATEENABLED=0 "/FILESTREAMSHARENAME=$filestreamShareName" /SQLSVCACCOUNT='NT SERVICE\MSSQLSERVER' /SQLSYSADMINACCOUNTS='BUILTIN\ADMINISTRATORS' /TCPENABLED=1 /NPENABLED=0 /IACCEPTSQLSERVERLICENSETERMS /SQLCOLLATION=$Collation $installOptions
+            $setupExitCode = $LASTEXITCODE
+            if ($setupExitCode -in @(0, 3010)) {
+                break
+            }
+
             $setupLogPath = Join-Path $env:ProgramFiles "Microsoft SQL Server\$($versionMajor * 10)\Setup Bootstrap\Log"
             $engineLogPath = Join-Path $env:ProgramFiles "Microsoft SQL Server\MSSQL$versionMajor.MSSQLSERVER\MSSQL\Log\ERRORLOG"
             try {
@@ -96,7 +122,36 @@ if ("sqlengine" -in $Install) {
             } catch {
                 Write-Warning "Could not read SQL Server diagnostic logs: $($_.Exception.Message)"
             }
-            throw "SQL Server setup failed with exit code $setupExitCode. Retry on a fresh runner after investigating the diagnostic logs."
+
+            if ($RetrySqlEngineOnCleanRunner -ne 'true' -or $attempt -eq 2) {
+                throw "SQL Server setup failed with exit code $setupExitCode. Retry on a fresh runner after investigating the diagnostic logs."
+            }
+
+            Write-Warning "SQL Server setup failed with exit code $setupExitCode. Removing the failed installation before one retry."
+            $instanceId = Get-DefaultSqlInstanceId
+            if ($instanceId -and $instanceId -ne "MSSQL$versionMajor.MSSQLSERVER") {
+                throw "Cannot clean up SQL Server: the default instance belongs to $instanceId."
+            }
+            if ($instanceId -or (Get-DefaultSqlService)) {
+                .\setup\setup.exe /q /ACTION=Uninstall /FEATURES=SQLENGINE,FULLTEXT /INSTANCENAME=MSSQLSERVER /IACCEPTSQLSERVERLICENSETERMS
+                $uninstallExitCode = $LASTEXITCODE
+                if ($uninstallExitCode -ne 0) {
+                    throw "SQL Server uninstall failed with exit code $uninstallExitCode. No files or shares were removed."
+                }
+                if ((Get-DefaultSqlService) -or (Get-DefaultSqlInstanceId)) {
+                    throw "SQL Server uninstall did not remove the default instance. No files or shares were removed."
+                }
+            }
+            if (Test-Path -LiteralPath $instancePath) {
+                $instanceDirectory = Get-Item -LiteralPath $instancePath -Force -ErrorAction Stop
+                if ($instanceDirectory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                    throw "Cannot clean up SQL Server: $instancePath is a reparse point."
+                }
+                Remove-Item -LiteralPath $instancePath -Recurse -Force -ErrorAction Stop
+            }
+            if (Get-SmbShare -ErrorAction Stop | Where-Object Name -eq $filestreamShareName) {
+                Remove-SmbShare -Name $filestreamShareName -Force -ErrorAction Stop
+            }
         }
 
         Set-ItemProperty -path "HKLM:\Software\Microsoft\Microsoft SQL Server\MSSQL$versionMajor.MSSQLSERVER\MSSQLSERVER\" -Name LoginMode -Value 2

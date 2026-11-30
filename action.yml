@@ -32,6 +32,10 @@ inputs:
     description: "Set this to true for only downloading"
     required: false
     default: 'false'
+  retry-sqlengine-on-clean-runner:
+    description: "On a disposable Windows runner, remove a failed SQL Engine installation and retry once"
+    required: false
+    default: 'false'
 runs:
   using: "composite"
   steps:
@@ -67,6 +71,7 @@ runs:
             Collation       = "${{ inputs.Collation }}"
             Version         = "${{ inputs.Version }}"
             Path            = "${{ inputs.download-path }}"
+            RetrySqlEngineOnCleanRunner = "${{ inputs.retry-sqlengine-on-clean-runner }}"
         }
 
         .\main.ps1 @params

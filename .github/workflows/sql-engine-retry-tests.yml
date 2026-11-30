@@ -1,0 +1,78 @@
+name: SQL Engine retry tests
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  retry-scenarios:
+    name: Simulated SQL Engine failure scenarios
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run retry and cleanup tests
+        shell: pwsh
+        run: python .\tests\test_sql_retry.py
+
+  real-install-retry:
+    name: Real SQL Server install and retry
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Inject a first-attempt failure
+        shell: pwsh
+        run: |
+          $path = Join-Path $env:GITHUB_WORKSPACE 'main.ps1'
+          $script = Get-Content -LiteralPath $path -Raw
+          $setupMarker = '$setupExitCode = $LASTEXITCODE'
+          $uninstallMarker = '$uninstallExitCode = $LASTEXITCODE'
+          foreach ($marker in @($setupMarker, $uninstallMarker)) {
+            if ([regex]::Matches($script, [regex]::Escape($marker)).Count -ne 1) {
+              throw "Expected exactly one occurrence of: $marker"
+            }
+          }
+          $setupInjection = @'
+          $setupExitCode = $LASTEXITCODE
+          if ($attempt -eq 1 -and $setupExitCode -eq 0) {
+              Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'sql-first-install') -Value 'success'
+              $setupExitCode = -2061893607
+          } elseif ($attempt -eq 2 -and $setupExitCode -eq 0) {
+              Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'sql-second-install') -Value 'success'
+          }
+          '@
+          $uninstallInjection = @'
+          $uninstallExitCode = $LASTEXITCODE
+          if ($uninstallExitCode -eq 0) {
+              Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'sql-uninstall') -Value 'success'
+          }
+          '@
+          $script = $script.Replace($setupMarker, $setupInjection).Replace($uninstallMarker, $uninstallInjection)
+          Set-Content -LiteralPath $path -Value $script -NoNewline
+
+      - name: Install SQL Server with retry enabled
+        uses: ./
+        with:
+          install: sqlengine
+          version: '2019'
+          collation: Latin1_General_CI_AS_KS
+          sa-password: Test-Sql-Retry-123!
+          retry-sqlengine-on-clean-runner: 'true'
+
+      - name: Verify retry and database connectivity
+        shell: pwsh
+        run: |
+          foreach ($marker in @('sql-first-install', 'sql-uninstall', 'sql-second-install')) {
+            if (-not (Test-Path -LiteralPath (Join-Path $env:RUNNER_TEMP $marker))) {
+              throw "Missing retry marker: $marker"
+            }
+          }
+          sqlcmd -S localhost -E -b -Q "SELECT 1;"
+          if ($LASTEXITCODE -ne 0) { throw "Windows authentication failed." }
+          sqlcmd -S localhost -U sa -P 'Test-Sql-Retry-123!' -b -Q "IF SERVERPROPERTY('Collation') <> 'Latin1_General_CI_AS_KS' THROW 50000, 'Unexpected collation', 1; SELECT 1;"
+          if ($LASTEXITCODE -ne 0) { throw "SQL authentication or collation check failed." }

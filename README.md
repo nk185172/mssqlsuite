@@ -25,8 +25,9 @@ Create a workflow `.yml` file in your repositories `.github/workflows` directory
 * `collation` - Change the collation associated with the SQL Server instance
 * `version` - The version of SQL Server to install in year format. Options are 2017 and 2019, defaults to 2019
 * `show-log` - Show logs, including docker logs, for troubleshooting
+* `retry-sqlengine-on-clean-runner` - Set to `true` only on a disposable Windows runner to uninstall and remove a failed SQL Engine installation and retry once. Defaults to `false`.
 
-Windows SQL Engine installation failures are not retried on the same machine because setup can leave a partial instance and database files behind. On setup failure, the action writes recent setup and engine diagnostics to the job log; investigate them and retry on a fresh runner. These logs may contain machine and configuration details.
+By default, Windows SQL Engine installation failures are not retried on the same machine because setup can leave a partial instance and database files behind. The opt-in retry requires that the default instance and its data directory did not exist before installation. On setup failure, the action writes recent setup and engine diagnostics to the job log. These logs may contain machine and configuration details.
 
 ### Outputs
 

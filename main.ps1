@@ -68,10 +68,35 @@ if ("sqlengine" -in $Install) {
             Write-Output "FILESTREAM share MSSQLSERVER already exists; using $filestreamShareName"
         }
 
+        $setupStartTime = Get-Date
         .\setup\setup.exe /q /ACTION=Install /INSTANCENAME=MSSQLSERVER /ASSYSADMINACCOUNTS='BUILTIN\ADMINISTRATORS' /FEATURES='SQLENGINE,FULLTEXT' /FILESTREAMLEVEL=3 /UPDATEENABLED=0 "/FILESTREAMSHARENAME=$filestreamShareName" /SQLSVCACCOUNT='NT SERVICE\MSSQLSERVER' /SQLSYSADMINACCOUNTS='BUILTIN\ADMINISTRATORS' /TCPENABLED=1 /NPENABLED=0 /IACCEPTSQLSERVERLICENSETERMS /SQLCOLLATION=$Collation $installOptions
         $setupExitCode = $LASTEXITCODE
         if ($setupExitCode -notin @(0, 3010)) {
-            throw "SQL Server setup failed with exit code $setupExitCode."
+            $setupLogPath = Join-Path $env:ProgramFiles "Microsoft SQL Server\$($versionMajor * 10)\Setup Bootstrap\Log"
+            $engineLogPath = Join-Path $env:ProgramFiles "Microsoft SQL Server\MSSQL$versionMajor.MSSQLSERVER\MSSQL\Log\ERRORLOG"
+            try {
+                $logs = @()
+                if (Test-Path -LiteralPath $setupLogPath) {
+                    $logs += Get-ChildItem -LiteralPath $setupLogPath -Filter 'Summary*.txt' -File -ErrorAction Stop |
+                        Where-Object LastWriteTime -ge $setupStartTime
+                    $logs += Get-ChildItem -LiteralPath $setupLogPath -Filter 'Detail.txt' -File -Recurse -ErrorAction Stop |
+                        Where-Object LastWriteTime -ge $setupStartTime
+                }
+                if (Test-Path -LiteralPath $engineLogPath) {
+                    $logs += Get-Item -LiteralPath $engineLogPath -ErrorAction Stop |
+                        Where-Object LastWriteTime -ge $setupStartTime
+                }
+                if ($logs.Count -eq 0) {
+                    Write-Warning "No SQL Server setup or engine logs from this attempt were found."
+                }
+                foreach ($log in $logs) {
+                    Write-Output "Last 200 lines of $($log.FullName):"
+                    Get-Content -LiteralPath $log.FullName -Tail 200 -ErrorAction Stop
+                }
+            } catch {
+                Write-Warning "Could not read SQL Server diagnostic logs: $($_.Exception.Message)"
+            }
+            throw "SQL Server setup failed with exit code $setupExitCode. Retry on a fresh runner after investigating the diagnostic logs."
         }
 
         Set-ItemProperty -path "HKLM:\Software\Microsoft\Microsoft SQL Server\MSSQL$versionMajor.MSSQLSERVER\MSSQLSERVER\" -Name LoginMode -Value 2

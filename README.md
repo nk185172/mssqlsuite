@@ -26,6 +26,8 @@ Create a workflow `.yml` file in your repositories `.github/workflows` directory
 * `version` - The version of SQL Server to install in year format. Options are 2017 and 2019, defaults to 2019
 * `show-log` - Show logs, including docker logs, for troubleshooting
 
+Windows SQL Engine installation failures are not retried on the same machine because setup can leave a partial instance and database files behind. On setup failure, the action writes recent setup and engine diagnostics to the job log; investigate them and retry on a fresh runner. These logs may contain machine and configuration details.
+
 ### Outputs
 
 None

@@ -33,10 +33,14 @@ jobs:
         run: python .\tests\test_sql_retry.py
 
   real-install-retry:
-    name: Real SQL Server install and retry
+    name: Real SQL Server install and retry (${{ matrix.data-path }})
     if: ${{ !inputs.stress && !inputs['storage-probe'] }}
     runs-on: windows-2022
     timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        data-path: [default, fallback]
     steps:
       - uses: actions/checkout@v4
 
@@ -47,7 +51,8 @@ jobs:
           $script = Get-Content -LiteralPath $path -Raw
           $setupMarker = '$setupExitCode = $LASTEXITCODE'
           $uninstallMarker = '$uninstallExitCode = $LASTEXITCODE'
-          foreach ($marker in @($setupMarker, $uninstallMarker)) {
+          $sectorMarker = '$defaultSectorSize = Get-SqlPhysicalSectorSize $env:ProgramFiles'
+          foreach ($marker in @($setupMarker, $uninstallMarker, $sectorMarker)) {
             if ([regex]::Matches($script, [regex]::Escape($marker)).Count -ne 1) {
               throw "Expected exactly one occurrence of: $marker"
             }
@@ -56,6 +61,9 @@ jobs:
           $setupExitCode = $LASTEXITCODE
           if ($attempt -eq 1 -and $setupExitCode -eq 0) {
               Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'sql-first-install') -Value 'success'
+              if ($dataDirectory) {
+                  Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'sql-data-root') -Value $dataDirectory
+              }
               $setupExitCode = -2061893607
           } elseif ($attempt -eq 2 -and $setupExitCode -eq 0) {
               Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'sql-second-install') -Value 'success'
@@ -68,6 +76,9 @@ jobs:
           }
           '@
           $script = $script.Replace($setupMarker, $setupInjection).Replace($uninstallMarker, $uninstallInjection)
+          if ('${{ matrix.data-path }}' -eq 'fallback') {
+            $script = $script.Replace($sectorMarker, "$sectorMarker`n        `$defaultSectorSize = 8192")
+          }
           Set-Content -LiteralPath $path -Value $script -NoNewline
 
       - name: Install SQL Server with retry enabled
@@ -91,6 +102,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "Windows authentication failed." }
           sqlcmd -S localhost -U sa -P 'Test-Sql-Retry-123!' -b -Q "IF SERVERPROPERTY('Collation') <> 'Latin1_General_CI_AS_KS' THROW 50000, 'Unexpected collation', 1; SELECT 1;"
           if ($LASTEXITCODE -ne 0) { throw "SQL authentication or collation check failed." }
+          if ('${{ matrix.data-path }}' -eq 'fallback') {
+            $dataRoot = (Get-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'sql-data-root') -Raw).Trim()
+            $master = (sqlcmd -S localhost -E -b -h -1 -W -Q "SET NOCOUNT ON; SELECT physical_name FROM sys.master_files WHERE database_id = 1 AND file_id = 1;").Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $master.StartsWith("$dataRoot\", [StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $master)) {
+              throw "Master database is not present under the alternate data directory: $master"
+            }
+          }
 
   parallel-installations:
     name: SQL Server 2019 stress (${{ matrix.job }})

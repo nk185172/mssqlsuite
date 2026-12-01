@@ -44,6 +44,46 @@ if ("sqlengine" -in $Install) {
 
     if ($iswindows) {
 
+        function Get-SqlPhysicalSectorSize([string]$Location) {
+            $volume = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($Location))
+            if (-not $volume) {
+                throw "Cannot determine the volume for SQL Server data path '$Location'."
+            }
+            $sectorInfo = @(& fsutil fsinfo sectorinfo $volume.TrimEnd('\') 2>&1)
+            if ($LASTEXITCODE -ne 0) {
+                throw "Cannot read disk sector information for '$volume': $($sectorInfo -join ' ')"
+            }
+            $sizes = @()
+            foreach ($field in @('PhysicalBytesPerSectorForAtomicity', 'PhysicalBytesPerSectorForPerformance')) {
+                $match = [regex]::Match(($sectorInfo -join "`n"), "(?im)^\s*$field\s*:\s*(\d+)\s*$")
+                if (-not $match.Success) {
+                    throw "Cannot determine $field for '$volume' from fsutil output."
+                }
+                $sizes += [int]$match.Groups[1].Value
+            }
+            return ($sizes | Measure-Object -Maximum).Maximum
+        }
+
+        function New-CompatibleSqlDataDirectory {
+            if (-not $env:RUNNER_TEMP -or -not (Test-Path -LiteralPath $env:RUNNER_TEMP -PathType Container)) {
+                throw "SQL Server requires a compatible data volume, but RUNNER_TEMP is not an existing directory."
+            }
+            $sectorSize = Get-SqlPhysicalSectorSize $env:RUNNER_TEMP
+            if ($sectorSize -notin @(512, 4096)) {
+                throw "SQL Server requires 512-byte or 4096-byte sectors; the runner temporary volume reports $sectorSize bytes. Use a compatible runner volume."
+            }
+            $directory = Join-Path $env:RUNNER_TEMP "mssqlsuite-data-$([guid]::NewGuid().ToString('N'))"
+            New-Item -ItemType Directory -Path $directory -ErrorAction Stop | Out-Null
+            Write-Warning "Using compatible SQL Server data directory '$directory' ($sectorSize-byte physical sectors)."
+            return $directory
+        }
+
+        $defaultSectorSize = Get-SqlPhysicalSectorSize $env:ProgramFiles
+        $dataDirectory = $null
+        if ($defaultSectorSize -notin @(512, 4096)) {
+            Write-Warning "The default SQL Server data volume reports $defaultSectorSize-byte physical sectors."
+        }
+
         . $PSScriptRoot\download.ps1 -Path $Path -Version $Version
         Push-Location $path
 
@@ -93,9 +133,17 @@ if ("sqlengine" -in $Install) {
             }
         }
 
+        if ($defaultSectorSize -notin @(512, 4096)) {
+            $dataDirectory = New-CompatibleSqlDataDirectory
+        }
+
         for ($attempt = 1; $attempt -le 2; $attempt++) {
             $setupStartTime = Get-Date
-            .\setup\setup.exe /q /ACTION=Install /INSTANCENAME=MSSQLSERVER /ASSYSADMINACCOUNTS='BUILTIN\ADMINISTRATORS' /FEATURES='SQLENGINE,FULLTEXT' /FILESTREAMLEVEL=3 /UPDATEENABLED=0 "/FILESTREAMSHARENAME=$filestreamShareName" /SQLSVCACCOUNT='NT SERVICE\MSSQLSERVER' /SQLSYSADMINACCOUNTS='BUILTIN\ADMINISTRATORS' /TCPENABLED=1 /NPENABLED=0 /IACCEPTSQLSERVERLICENSETERMS /SQLCOLLATION=$Collation $installOptions
+            $dataDirectoryOption = @()
+            if ($dataDirectory) {
+                $dataDirectoryOption = @("/INSTALLSQLDATADIR=$dataDirectory")
+            }
+            .\setup\setup.exe /q /ACTION=Install /INSTANCENAME=MSSQLSERVER /ASSYSADMINACCOUNTS='BUILTIN\ADMINISTRATORS' /FEATURES='SQLENGINE,FULLTEXT' /FILESTREAMLEVEL=3 /UPDATEENABLED=0 "/FILESTREAMSHARENAME=$filestreamShareName" /SQLSVCACCOUNT='NT SERVICE\MSSQLSERVER' /SQLSYSADMINACCOUNTS='BUILTIN\ADMINISTRATORS' /TCPENABLED=1 /NPENABLED=0 /IACCEPTSQLSERVERLICENSETERMS /SQLCOLLATION=$Collation $installOptions @dataDirectoryOption
             $setupExitCode = $LASTEXITCODE
             if ($setupExitCode -in @(0, 3010)) {
                 break
@@ -103,6 +151,8 @@ if ("sqlengine" -in $Install) {
 
             $setupLogPath = Join-Path $env:ProgramFiles "Microsoft SQL Server\$($versionMajor * 10)\Setup Bootstrap\Log"
             $engineLogPath = Join-Path $env:ProgramFiles "Microsoft SQL Server\MSSQL$versionMajor.MSSQLSERVER\MSSQL\Log\ERRORLOG"
+            $alternateEngineLogPath = if ($dataDirectory) { Join-Path $dataDirectory "MSSQL$versionMajor.MSSQLSERVER\MSSQL\Log\ERRORLOG" }
+            $sectorFailure = $false
             try {
                 $logs = @()
                 if (Test-Path -LiteralPath $setupLogPath) {
@@ -111,9 +161,16 @@ if ("sqlengine" -in $Install) {
                     $logs += Get-ChildItem -LiteralPath $setupLogPath -Filter 'Detail.txt' -File -Recurse -ErrorAction Stop |
                         Where-Object LastWriteTime -ge $setupStartTime
                 }
-                if (Test-Path -LiteralPath $engineLogPath) {
-                    $logs += Get-Item -LiteralPath $engineLogPath -ErrorAction Stop |
-                        Where-Object LastWriteTime -ge $setupStartTime
+                foreach ($logPath in @($engineLogPath, $alternateEngineLogPath)) {
+                    if ($logPath -and (Test-Path -LiteralPath $logPath)) {
+                        $engineLog = Get-Item -LiteralPath $logPath -ErrorAction Stop
+                        if ($engineLog.LastWriteTime -ge $setupStartTime) {
+                            $logs += $engineLog
+                            if (Select-String -LiteralPath $logPath -Pattern 'Error: 5178|Error: 5179|misaligned log IOs' -Quiet -ErrorAction Stop) {
+                                $sectorFailure = $true
+                            }
+                        }
+                    }
                 }
                 if ($logs.Count -eq 0) {
                     Write-Warning "No SQL Server setup or engine logs from this attempt were found."
@@ -154,6 +211,18 @@ if ("sqlengine" -in $Install) {
             }
             if (Get-SmbShare -ErrorAction Stop | Where-Object Name -eq $filestreamShareName) {
                 Remove-SmbShare -Name $filestreamShareName -Force -ErrorAction Stop
+            }
+            if ($dataDirectory) {
+                if (Test-Path -LiteralPath $dataDirectory) {
+                    $directory = Get-Item -LiteralPath $dataDirectory -Force -ErrorAction Stop
+                    if ($directory.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                        throw "Cannot clean up SQL Server: $dataDirectory is a reparse point."
+                    }
+                    Remove-Item -LiteralPath $dataDirectory -Recurse -Force -ErrorAction Stop
+                }
+                New-Item -ItemType Directory -Path $dataDirectory -ErrorAction Stop | Out-Null
+            } elseif ($sectorFailure) {
+                $dataDirectory = New-CompatibleSqlDataDirectory
             }
         }
 

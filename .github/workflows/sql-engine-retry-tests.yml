@@ -13,6 +13,10 @@ on:
         description: Enable cleanup and retry on the disposable stress runners
         type: boolean
         default: true
+      storage-probe:
+        description: Inspect disk sector sizes on ten Windows runners
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -20,7 +24,7 @@ permissions:
 jobs:
   retry-scenarios:
     name: Simulated SQL Engine failure scenarios
-    if: ${{ !inputs.stress }}
+    if: ${{ !inputs.stress && !inputs['storage-probe'] }}
     runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +34,7 @@ jobs:
 
   real-install-retry:
     name: Real SQL Server install and retry
-    if: ${{ !inputs.stress }}
+    if: ${{ !inputs.stress && !inputs['storage-probe'] }}
     runs-on: windows-2022
     timeout-minutes: 45
     steps:
@@ -90,7 +94,7 @@ jobs:
 
   parallel-installations:
     name: SQL Server 2019 stress (${{ matrix.job }})
-    if: ${{ inputs.stress }}
+    if: ${{ inputs.stress && !inputs['storage-probe'] }}
     runs-on: windows-2022
     timeout-minutes: 30
     strategy:
@@ -163,3 +167,21 @@ jobs:
         run: |
           sqlcmd -S localhost -E -b -Q "IF CAST(SERVERPROPERTY('ProductVersion') AS nvarchar(128)) NOT LIKE '15.%' THROW 50000, 'Unexpected SQL Server version', 1; IF SERVERPROPERTY('Collation') <> 'Latin1_General_CI_AS_KS' THROW 50001, 'Unexpected collation', 1; IF NOT EXISTS (SELECT 1 FROM sys.sql_logins WHERE name = 'sa' AND is_disabled = 0) THROW 50002, 'sa login is disabled', 1; SELECT 1;"
           if ($LASTEXITCODE -ne 0) { throw "SQL Server verification failed." }
+
+  storage-probe:
+    if: ${{ inputs['storage-probe'] }}
+    name: Windows storage probe (${{ matrix.job }})
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        job: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    steps:
+      - name: Report SQL installation volume sector sizes
+        shell: pwsh
+        run: |
+          foreach ($drive in @('C:', 'D:')) {
+            Write-Output "Sector info for $drive"
+            fsutil fsinfo sectorinfo $drive
+            if ($LASTEXITCODE -ne 0) { throw "Could not read sector info for $drive." }
+          }

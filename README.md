@@ -29,7 +29,7 @@ Create a workflow `.yml` file in your repositories `.github/workflows` directory
 
 By default, Windows SQL Engine installation failures are not retried on the same machine because setup can leave a partial instance and database files behind. The opt-in retry requires that the default instance and its data directory did not exist before installation. On setup failure, the action writes recent setup and engine diagnostics to the job log. These logs may contain machine and configuration details.
 
-On Windows, the action checks the default data volume's physical sector size. If it is not 512 or 4096 bytes, the action uses a uniquely named directory on `RUNNER_TEMP` when that volume is compatible; otherwise it fails with an explanation. This data is stored in the runner's temporary directory and may be removed when the job ends. A sector-related setup failure may also trigger this fallback on the opt-in retry. The action does not change disk settings or reboot the runner.
+On Windows, the action checks the default installation volume's physical sector size. If it is not 512 or 4096 bytes, the action installs the instance binaries and data in a uniquely named directory on `RUNNER_TEMP` when that volume is compatible; otherwise it fails with an explanation. These files are stored in the runner's temporary directory and may be removed when the job ends. A sector-related setup failure may also trigger this fallback on the opt-in retry. The action does not change disk settings or reboot the runner.
 
 ### Outputs
 

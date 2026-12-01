@@ -108,6 +108,10 @@ jobs:
             if ($LASTEXITCODE -ne 0 -or -not $master.StartsWith("$dataRoot\", [StringComparison]::OrdinalIgnoreCase) -or -not (Test-Path -LiteralPath $master)) {
               throw "Master database is not present under the alternate data directory: $master"
             }
+            $resourceLog = Join-Path $dataRoot 'MSSQL15.MSSQLSERVER\MSSQL\Binn\mssqlsystemresource.ldf'
+            if (-not (Test-Path -LiteralPath $resourceLog)) {
+              throw "Resource database log is not present under the alternate instance directory: $resourceLog"
+            }
           }
 
   parallel-installations:

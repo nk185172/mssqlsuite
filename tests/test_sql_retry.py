@@ -25,12 +25,18 @@ class Stub {
         File.AppendAllText(actions, "install\n");
         string root = Environment.GetEnvironmentVariable("TEST_PROGRAMFILES");
         string dataRoot = Path.Combine(root, "Microsoft SQL Server");
+        string instanceRoot = dataRoot;
         foreach (string arg in args) {
             if (arg.StartsWith("/INSTALLSQLDATADIR=", StringComparison.OrdinalIgnoreCase)) {
                 dataRoot = arg.Substring("/INSTALLSQLDATADIR=".Length);
                 File.WriteAllText(Path.Combine(state, retry ? "retry-data-root" : "first-data-root"), dataRoot);
             }
+            if (arg.StartsWith("/INSTANCEDIR=", StringComparison.OrdinalIgnoreCase)) {
+                instanceRoot = arg.Substring("/INSTANCEDIR=".Length);
+                File.WriteAllText(Path.Combine(state, retry ? "retry-instance-root" : "first-instance-root"), instanceRoot);
+            }
         }
+        if (instanceRoot != dataRoot) return 11;
         string instance = Path.Combine(dataRoot, "MSSQL15.MSSQLSERVER");
         if (retry && (Directory.Exists(instance) || File.Exists(Path.Combine(state, "share"))))
             return 9;
@@ -269,6 +275,9 @@ def main():
                 assert (state / "retry-data-root").exists(), output
                 assert (state / "first-data-root").exists() == (mode == "bad-default"), output
                 assert (state / "retry-data-root").read_text().startswith(str(runner_temp)), output
+                assert (state / "retry-instance-root").read_text() == (state / "retry-data-root").read_text()
+                if mode == "bad-default":
+                    assert (state / "first-instance-root").read_text() == (state / "first-data-root").read_text()
             if mode == "normal":
                 assert not (state / "first-data-root").exists()
             if mode in ("passwordfail", "enablefail"):

@@ -141,7 +141,7 @@ if ("sqlengine" -in $Install) {
             $setupStartTime = Get-Date
             $dataDirectoryOption = @()
             if ($dataDirectory) {
-                $dataDirectoryOption = @("/INSTALLSQLDATADIR=$dataDirectory")
+                $dataDirectoryOption = @("/INSTANCEDIR=$dataDirectory", "/INSTALLSQLDATADIR=$dataDirectory")
             }
             .\setup\setup.exe /q /ACTION=Install /INSTANCENAME=MSSQLSERVER /ASSYSADMINACCOUNTS='BUILTIN\ADMINISTRATORS' /FEATURES='SQLENGINE,FULLTEXT' /FILESTREAMLEVEL=3 /UPDATEENABLED=0 "/FILESTREAMSHARENAME=$filestreamShareName" /SQLSVCACCOUNT='NT SERVICE\MSSQLSERVER' /SQLSYSADMINACCOUNTS='BUILTIN\ADMINISTRATORS' /TCPENABLED=1 /NPENABLED=0 /IACCEPTSQLSERVERLICENSETERMS /SQLCOLLATION=$Collation $installOptions @dataDirectoryOption
             $setupExitCode = $LASTEXITCODE
